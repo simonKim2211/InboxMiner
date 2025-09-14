@@ -21,6 +21,13 @@ export async function getGmailClient() {
   return google.gmail({ version: "v1", auth: oauth2Client })
 }
 
+export interface AttachmentInfo {
+  filename: string
+  mimeType: string
+  size: number
+  attachmentId?: string
+}
+
 export interface EmailData {
   id: string
   threadId: string
@@ -30,6 +37,7 @@ export interface EmailData {
   date: string
   body: string
   snippet: string
+  attachments: AttachmentInfo[]
 }
 
 export function parseDateRangeFromQuery(query: string): { after?: string, before?: string } {
@@ -94,6 +102,46 @@ function htmlToText(html: string): string {
   return text.trim();
 }
 
+// Extract attachment information from email parts
+function extractAttachments(parts: any[], attachments: AttachmentInfo[] = []): AttachmentInfo[] {
+  if (!parts) return attachments;
+
+  for (const part of parts) {
+    // Check if this part is an attachment
+    if (part.filename && part.body?.attachmentId) {
+      attachments.push({
+        filename: part.filename,
+        mimeType: part.mimeType || 'application/octet-stream',
+        size: part.body.size || 0,
+        attachmentId: part.body.attachmentId
+      });
+    }
+
+    // Check for inline attachments or parts with Content-Disposition
+    if (part.headers) {
+      const disposition = part.headers.find((h: any) => 
+        h.name.toLowerCase() === 'content-disposition'
+      )?.value;
+      
+      if (disposition && disposition.includes('attachment') && part.filename) {
+        attachments.push({
+          filename: part.filename,
+          mimeType: part.mimeType || 'application/octet-stream',
+          size: part.body?.size || 0,
+          attachmentId: part.body?.attachmentId
+        });
+      }
+    }
+
+    // Recursively check nested parts
+    if (part.parts) {
+      extractAttachments(part.parts, attachments);
+    }
+  }
+
+  return attachments;
+}
+
 // Enhanced body extraction that handles both plain text and HTML content
 function getBodyFromPayload(payload: any): string {
   if (!payload) return "";
@@ -110,6 +158,11 @@ function getBodyFromPayload(payload: any): string {
 
   // Process each part
   for (const part of parts) {
+    // Skip attachments when extracting body text
+    if (part.filename && part.body?.attachmentId) {
+      continue;
+    }
+
     if (part.body?.data) {
       const content = Buffer.from(part.body.data, "base64").toString("utf-8");
       
@@ -149,34 +202,69 @@ function getBodyFromPayload(payload: any): string {
 
 export async function searchEmails(query: string, maxResults: number): Promise<EmailData[]> {
   const gmail = await getGmailClient();
-  const gmailQuery = buildGmailQuery(query); // Use the helper for natural language
+  const gmailQuery = buildGmailQuery(query);
+  
+  console.log(`Searching Gmail with query: "${gmailQuery}"`); // Debug logging
+  
   const res = await gmail.users.messages.list({
     userId: "me",
     q: gmailQuery,
     maxResults,
   });
+  
   const messages = res.data.messages || [];
+  console.log(`Found ${messages.length} messages`); // Debug logging
+  
   const emails: EmailData[] = [];
+  
   for (const msg of messages) {
-    const emailRes = await gmail.users.messages.get({ userId: "me", id: msg.id! });
-    const payload = emailRes.data.payload;
-    const headers = payload?.headers || [];
-    const subject = headers.find(h => h.name === "Subject")?.value || "";
-    const from = headers.find(h => h.name === "From")?.value || "";
-    const to = headers.find(h => h.name === "To")?.value || "";
-    const date = headers.find(h => h.name === "Date")?.value || "";
-    const snippet = emailRes.data.snippet || "";
-    const body = getBodyFromPayload(payload);
-    emails.push({
-      id: msg.id!,
-      threadId: emailRes.data.threadId!,
-      subject,
-      from,
-      to,
-      date,
-      body,
-      snippet,
-    });
+    try {
+      const emailRes = await gmail.users.messages.get({ 
+        userId: "me", 
+        id: msg.id!,
+        format: 'full' // Ensure we get the full message with all parts
+      });
+      
+      const payload = emailRes.data.payload;
+      const headers = payload?.headers || [];
+      const subject = headers.find(h => h.name === "Subject")?.value || "";
+      const from = headers.find(h => h.name === "From")?.value || "";
+      const to = headers.find(h => h.name === "To")?.value || "";
+      const date = headers.find(h => h.name === "Date")?.value || "";
+      const snippet = emailRes.data.snippet || "";
+      
+      // Extract body text
+      const body = getBodyFromPayload(payload);
+      
+      // Extract attachments
+      const attachments = payload?.parts ? extractAttachments(payload.parts) : [];
+      
+      // Include attachment information in body text for AI processing
+      let enhancedBody = body;
+      if (attachments.length > 0) {
+        const attachmentList = attachments.map(att => 
+          `- ${att.filename} (${att.mimeType}, ${Math.round(att.size / 1024)}KB)`
+        ).join('\n');
+        enhancedBody += `\n\nAttachments (${attachments.length}):\n${attachmentList}`;
+      }
+      
+      emails.push({
+        id: msg.id!,
+        threadId: emailRes.data.threadId!,
+        subject,
+        from,
+        to,
+        date,
+        body: enhancedBody,
+        snippet,
+        attachments,
+      });
+    } catch (error) {
+      console.error(`Error fetching email ${msg.id}:`, error);
+      // Continue with other emails even if one fails
+    }
   }
+  
+  console.log(`Successfully processed ${emails.length} emails`); // Debug logging
   return emails;
 }
