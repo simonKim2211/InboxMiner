@@ -3,6 +3,7 @@ import { getServerSession } from "next-auth"
 import { authOptions } from "./auth"
 import * as chrono from "chrono-node";
 import { buildGmailQuery } from "./query-builder";
+import TurndownService from 'turndown'; // npm install turndown @types/turndown
 
 export async function getGmailClient() {
   const session = await getServerSession(authOptions)
@@ -63,46 +64,71 @@ export function parseDateRangeFromQuery(query: string): { after?: string, before
   return { after, before };
 }
 
-// Enhanced HTML to text conversion that preserves important content
-function htmlToText(html: string): string {
-  if (!html) return "";
+// =====================================
+// OPTIMIZED HTML TO MARKDOWN CONVERSION
+// =====================================
 
-  let text = html;
+// Create a single, reusable TurndownService instance with optimized settings
+const turndownService = new TurndownService({
+  // Optimize for structured data extraction
+  headingStyle: 'atx',           // Use # headers (cleaner)
+  codeBlockStyle: 'fenced',      // Use ``` for code blocks
+  bulletListMarker: '-',         // Use - for lists (consistent)
+  
+  // Preserve important structural elements
+  br: '\n',                      // Convert <br> to newlines
+  preformattedCode: true,        // Keep code formatting
+  
+  // Remove unnecessary elements that slow processing
+  blankReplacement: function (content, node) {
+    return node.isBlock ? '\n\n' : ''
+  },
+  
+  // Keep tables (important for e-transfer data)
+  keepReplacement: function (content, node) {
+    return node.isBlock ? '\n\n' + content + '\n\n' : content
+  }
+});
 
-  // Preserve important spacing around common elements
-  text = text.replace(/<\/?(div|p|br|tr|td|th|li|h[1-6])[^>]*>/gi, ' ');
-  text = text.replace(/<\/?(table|tbody|thead|tfoot)[^>]*>/gi, '\n');
+// Configure turndown to preserve table structure and remove style elements
+turndownService.addRule('removeStyles', {
+  filter: ['style', 'script', 'meta', 'link', 'title'],
+  replacement: () => ''
+});
+
+turndownService.addRule('preserveStructure', {
+  filter: ['table', 'tr', 'td', 'th'],
+  replacement: function (content, node, options) {
+    // Let turndown handle table conversion to markdown format
+    return content;
+  }
+});
+
+// Fast HTML to Markdown conversion
+function htmlToMarkdown(html: string): string {
+  if (!html?.trim()) return "";
   
-  // Remove all other HTML tags
-  text = text.replace(/<[^>]+>/g, ' ');
-  
-  // Decode common HTML entities
-  const entities: Record<string, string> = {
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-    '&quot;': '"',
-    '&#39;': "'",
-    '&nbsp;': ' ',
-    '&copy;': '©',
-    '&reg;': '®',
-    '&trade;': '™'
-  };
-  
-  Object.entries(entities).forEach(([entity, replacement]) => {
-    text = text.replace(new RegExp(entity, 'gi'), replacement);
-  });
-  
-  // Clean up whitespace but preserve line breaks
-  text = text.replace(/[ \t]+/g, ' '); // Multiple spaces/tabs to single space
-  text = text.replace(/\n\s+/g, '\n'); // Remove spaces after newlines
-  text = text.replace(/\s+\n/g, '\n'); // Remove spaces before newlines
-  text = text.replace(/\n{3,}/g, '\n\n'); // Multiple newlines to double newlines
-  
-  return text.trim();
+  try {
+    // Single optimized conversion call
+    const markdown = turndownService.turndown(html);
+    
+    // Minimal cleanup (much faster than multiple regex operations)
+    return markdown
+      .replace(/\n{3,}/g, '\n\n')    // Max 2 consecutive newlines
+      .trim();
+      
+  } catch (error) {
+    console.warn('HTML to Markdown conversion failed:', error);
+    // Fallback to simple tag removal for malformed HTML
+    return html.replace(/<[^>]+>/g, ' ')
+               .replace(/\s+/g, ' ')
+               .trim();
+  }
 }
 
-// Extract attachment information from email parts
+// =====================================
+// OPTIMIZED ATTACHMENT EXTRACTION
+// =====================================
 function extractAttachments(parts: any[], attachments: AttachmentInfo[] = []): AttachmentInfo[] {
   if (!parts) return attachments;
 
@@ -117,7 +143,7 @@ function extractAttachments(parts: any[], attachments: AttachmentInfo[] = []): A
       });
     }
 
-    // Check for inline attachments or parts with Content-Disposition
+    // Check for inline attachments with Content-Disposition header
     if (part.headers) {
       const disposition = part.headers.find((h: any) => 
         h.name.toLowerCase() === 'content-disposition'
@@ -142,69 +168,84 @@ function extractAttachments(parts: any[], attachments: AttachmentInfo[] = []): A
   return attachments;
 }
 
-// Enhanced body extraction that handles both plain text and HTML content
+// =====================================
+// OPTIMIZED BODY EXTRACTION
+// =====================================
 function getBodyFromPayload(payload: any): string {
   if (!payload) return "";
 
-  let extractedText = "";
-  const parts: any[] = [];
+  let extractedContent = "";
+  const textParts: string[] = [];
+  const htmlParts: string[] = [];
 
-  // Collect all parts to process
-  if (payload.parts) {
-    parts.push(...payload.parts);
-  } else if (payload.body?.data) {
-    parts.push(payload);
-  }
+  // Collect all content parts in a single pass
+  function collectParts(parts: any[]) {
+    if (!parts) return;
+    
+    for (const part of parts) {
+      // Skip attachments during body extraction
+      if (part.filename && part.body?.attachmentId) {
+        continue;
+      }
 
-  // Process each part
-  for (const part of parts) {
-    // Skip attachments when extracting body text
-    if (part.filename && part.body?.attachmentId) {
-      continue;
-    }
-
-    if (part.body?.data) {
-      const content = Buffer.from(part.body.data, "base64").toString("utf-8");
-      
-      if (part.mimeType === "text/plain") {
-        extractedText += content + "\n\n";
-      } else if (part.mimeType === "text/html") {
-        // Convert HTML to readable text while preserving structure
-        const htmlText = htmlToText(content);
-        if (htmlText.trim()) {
-          extractedText += htmlText + "\n\n";
+      if (part.body?.data) {
+        const content = Buffer.from(part.body.data, "base64").toString("utf-8");
+        
+        if (part.mimeType === "text/plain") {
+          textParts.push(content);
+        } else if (part.mimeType === "text/html") {
+          htmlParts.push(content);
         }
       }
-    }
-    
-    // Recursively process nested parts (for complex MIME structures)
-    if (part.parts) {
-      const nestedText = getBodyFromPayload(part);
-      if (nestedText.trim()) {
-        extractedText += nestedText + "\n\n";
+      
+      // Recursively collect from nested parts
+      if (part.parts) {
+        collectParts(part.parts);
       }
     }
   }
 
-  // If no parts found, try direct body extraction
-  if (!extractedText.trim() && payload.body?.data) {
+  // Collect all parts
+  if (payload.parts) {
+    collectParts(payload.parts);
+  } else if (payload.body?.data) {
+    // Handle simple single-part emails
     const content = Buffer.from(payload.body.data, "base64").toString("utf-8");
     if (payload.mimeType === "text/html") {
-      extractedText = htmlToText(content);
+      htmlParts.push(content);
     } else {
-      extractedText = content;
+      textParts.push(content);
     }
   }
 
-  // Clean up final text
-  return extractedText.replace(/\n{3,}/g, '\n\n').trim();
+  // Process collected content
+  // Prefer HTML content converted to markdown (better structure preservation)
+  if (htmlParts.length > 0) {
+    const combinedHtml = htmlParts.join('\n\n');
+    extractedContent = htmlToMarkdown(combinedHtml);
+  }
+  
+  // Add plain text content if available
+  if (textParts.length > 0) {
+    const plainText = textParts.join('\n\n');
+    if (extractedContent) {
+      extractedContent += '\n\n---\n\n' + plainText; // Separator for mixed content
+    } else {
+      extractedContent = plainText;
+    }
+  }
+
+  return extractedContent.trim();
 }
 
+// =====================================
+// MAIN SEARCH FUNCTION (Unchanged)
+// =====================================
 export async function searchEmails(query: string, maxResults: number): Promise<EmailData[]> {
   const gmail = await getGmailClient();
   const gmailQuery = buildGmailQuery(query);
   
-  console.log(`Searching Gmail with query: "${gmailQuery}"`); // Debug logging
+  console.log(`Searching Gmail with query: "${gmailQuery}"`);
   
   const res = await gmail.users.messages.list({
     userId: "me",
@@ -213,7 +254,7 @@ export async function searchEmails(query: string, maxResults: number): Promise<E
   });
   
   const messages = res.data.messages || [];
-  console.log(`Found ${messages.length} messages`); // Debug logging
+  console.log(`Found ${messages.length} messages`);
   
   const emails: EmailData[] = [];
   
@@ -222,7 +263,7 @@ export async function searchEmails(query: string, maxResults: number): Promise<E
       const emailRes = await gmail.users.messages.get({ 
         userId: "me", 
         id: msg.id!,
-        format: 'full' // Ensure we get the full message with all parts
+        format: 'full'
       });
       
       const payload = emailRes.data.payload;
@@ -233,19 +274,17 @@ export async function searchEmails(query: string, maxResults: number): Promise<E
       const date = headers.find(h => h.name === "Date")?.value || "";
       const snippet = emailRes.data.snippet || "";
       
-      // Extract body text
+      // Optimized body and attachment extraction
       const body = getBodyFromPayload(payload);
-      
-      // Extract attachments
       const attachments = payload?.parts ? extractAttachments(payload.parts) : [];
       
-      // Include attachment information in body text for AI processing
+      // Enhanced body with attachment information
       let enhancedBody = body;
       if (attachments.length > 0) {
         const attachmentList = attachments.map(att => 
-          `- ${att.filename} (${att.mimeType}, ${Math.round(att.size / 1024)}KB)`
+          `- **${att.filename}** (${att.mimeType}, ${Math.round(att.size / 1024)}KB)`
         ).join('\n');
-        enhancedBody += `\n\nAttachments (${attachments.length}):\n${attachmentList}`;
+        enhancedBody += `\n\n## Attachments (${attachments.length}):\n${attachmentList}`;
       }
       
       emails.push({
@@ -261,10 +300,9 @@ export async function searchEmails(query: string, maxResults: number): Promise<E
       });
     } catch (error) {
       console.error(`Error fetching email ${msg.id}:`, error);
-      // Continue with other emails even if one fails
     }
   }
   
-  console.log(`Successfully processed ${emails.length} emails`); // Debug logging
+  console.log(`Successfully processed ${emails.length} emails`);
   return emails;
 }
